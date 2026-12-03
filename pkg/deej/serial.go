@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jacobsa/go-serial/serial"
@@ -17,29 +18,34 @@ import (
 	"github.com/omriharel/deej/pkg/deej/util"
 )
 
+const (
+	// how long to wait between attempts to connect to the board
+	defaultRetryInterval = 2 * time.Second
+
+	// how long to wait for the connection loop to exit when stopping
+	stopTimeout = time.Second
+)
+
 // SerialIO provides a deej-aware abstraction layer to managing serial I/O
 type SerialIO struct {
-	comPort  string
-	baudRate uint
-
 	deej   *Deej
 	logger *zap.SugaredLogger
 
-	stopChannel chan bool
-	connected   bool
+	// opens the serial port, replaceable for testing
+	openPort      func(serial.OpenOptions) (io.ReadWriteCloser, error)
+	retryInterval time.Duration
+
+	// guards the connection state below
+	lock        sync.Mutex
 	connOptions serial.OpenOptions
 	conn        io.ReadWriteCloser
+	stopChannel chan struct{} // closed to stop the connection loop, nil when it isn't running
+	doneChannel chan struct{} // closed by the connection loop once it has exited
 
 	lastKnownNumSliders        int
 	currentSliderPercentValues []float32
 
 	sliderMoveConsumers []chan SliderMoveEvent
-
-	reconnectTicker *time.Ticker
-	stopTicker      chan bool
-
-	retryCount int
-	maxRetries int
 }
 
 // SliderMoveEvent represents a single slider move captured by deej
@@ -58,13 +64,9 @@ func NewSerialIO(deej *Deej, logger *zap.SugaredLogger) (*SerialIO, error) {
 	sio := &SerialIO{
 		deej:                deej,
 		logger:              logger,
-		stopChannel:         make(chan bool),
-		connected:           false,
-		conn:                nil,
+		openPort:            serial.Open,
+		retryInterval:       defaultRetryInterval,
 		sliderMoveConsumers: []chan SliderMoveEvent{},
-		reconnectTicker:     time.NewTicker(30 * time.Second),
-		stopTicker:          make(chan bool),
-		maxRetries:          5,
 		connOptions: serial.OpenOptions{
 			DataBits:        8,
 			StopBits:        1,
@@ -80,48 +82,53 @@ func NewSerialIO(deej *Deej, logger *zap.SugaredLogger) (*SerialIO, error) {
 	return sio, nil
 }
 
-// Start attempts to connect to our arduino chip
+// Start begins maintaining a connection to our arduino chip in the background. If the board isn't
+// available (or gets unplugged later on), it keeps trying to connect until Stop is called
 func (sio *SerialIO) Start() error {
+	sio.lock.Lock()
+	defer sio.lock.Unlock()
 
 	// don't allow multiple concurrent connections
-	if sio.connected {
-		sio.logger.Warn("Already connected, can't start another without closing first")
+	if sio.stopChannel != nil {
+		sio.logger.Warn("Already started, can't start another connection without stopping first")
 		return errors.New("serial: connection already active")
 	}
 
-	if err := sio.connect(); err != nil {
-		return fmt.Errorf("failed to connect: %w", err)
-	}
+	sio.connOptions.PortName = sio.deej.config.ConnectionInfo.COMPort
+	sio.connOptions.BaudRate = uint(sio.deej.config.ConnectionInfo.BaudRate)
 
-	// Add reconnection goroutine
-	go func() {
-		for {
-			select {
-			case <-sio.reconnectTicker.C:
-				if !sio.connected {
-					sio.logger.Debug("Attempting to reconnect...")
-					if err := sio.connect(); err != nil {
-						sio.logger.Warnw("Failed to reconnect", "error", err)
-					}
-				}
-			case <-sio.stopTicker:
-				sio.reconnectTicker.Stop()
-				return
-			}
-		}
-	}()
+	sio.stopChannel = make(chan struct{})
+	sio.doneChannel = make(chan struct{})
+
+	go sio.maintainConnection(sio.connOptions, sio.stopChannel, sio.doneChannel)
 
 	return nil
 }
 
-// Stop signals us to shut down our serial connection, if one is active
+// Stop shuts down our serial connection, if one is active, and stops any attempts to establish one
 func (sio *SerialIO) Stop() {
-	sio.stopTicker <- true
-	if sio.connected {
-		sio.logger.Debug("Shutting down serial connection")
-		sio.stopChannel <- true
-	} else {
-		sio.logger.Debug("Not currently connected, nothing to stop")
+	sio.lock.Lock()
+
+	if sio.stopChannel == nil {
+		sio.lock.Unlock()
+		sio.logger.Debug("Not currently started, nothing to stop")
+		return
+	}
+
+	sio.logger.Debug("Shutting down serial connection")
+
+	doneChannel := sio.doneChannel
+	close(sio.stopChannel)
+	sio.stopChannel = nil
+
+	// closing the port also unblocks a pending read
+	sio.closeConn()
+	sio.lock.Unlock()
+
+	select {
+	case <-doneChannel:
+	case <-time.After(stopTimeout):
+		sio.logger.Warn("Timed out waiting for serial connection to shut down")
 	}
 }
 
@@ -153,20 +160,18 @@ func (sio *SerialIO) setupOnConfigReload() {
 					sio.lastKnownNumSliders = 0
 				}()
 
-				// if connection params have changed, attempt to stop and start the connection
-				if sio.deej.config.ConnectionInfo.COMPort != sio.connOptions.PortName ||
-					uint(sio.deej.config.ConnectionInfo.BaudRate) != sio.connOptions.BaudRate {
+				// if connection params have changed, stop and start the connection
+				sio.lock.Lock()
+				paramsChanged := sio.deej.config.ConnectionInfo.COMPort != sio.connOptions.PortName ||
+					uint(sio.deej.config.ConnectionInfo.BaudRate) != sio.connOptions.BaudRate
+				sio.lock.Unlock()
 
+				if paramsChanged {
 					sio.logger.Info("Detected change in connection parameters, attempting to renew connection")
 					sio.Stop()
 
-					// let the connection close
-					<-time.After(stopDelay)
-
 					if err := sio.Start(); err != nil {
 						sio.logger.Warnw("Failed to renew connection after parameter change", "error", err)
-					} else {
-						sio.logger.Debug("Renewed connection successfully")
 					}
 				}
 			}
@@ -174,15 +179,19 @@ func (sio *SerialIO) setupOnConfigReload() {
 	}()
 }
 
-func (sio *SerialIO) close(logger *zap.SugaredLogger) {
+// closeConn closes the current connection, if there is one. The lock must be held when calling this
+func (sio *SerialIO) closeConn() {
+	if sio.conn == nil {
+		return
+	}
+
 	if err := sio.conn.Close(); err != nil {
-		logger.Warnw("Failed to close serial connection", "error", err)
+		sio.logger.Warnw("Failed to close serial connection", "error", err)
 	} else {
-		logger.Debug("Serial connection closed")
+		sio.logger.Debug("Serial connection closed")
 	}
 
 	sio.conn = nil
-	sio.connected = false
 }
 
 func (sio *SerialIO) handleLine(logger *zap.SugaredLogger, line string) {
@@ -261,70 +270,98 @@ func (sio *SerialIO) deliverMoveEvents(moveEvents []SliderMoveEvent) {
 	}
 }
 
-func (sio *SerialIO) connect() error {
-	if sio.connected {
-		return nil
-	}
+// maintainConnection connects to the board and reads from it, reconnecting whenever the connection
+// can't be established or is lost. It returns once the stop channel is closed
+func (sio *SerialIO) maintainConnection(options serial.OpenOptions, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
 
-	// Update connection options
-	sio.connOptions.PortName = sio.deej.config.ConnectionInfo.COMPort
-	sio.connOptions.BaudRate = uint(sio.deej.config.ConnectionInfo.BaudRate)
+	notified := false
+	lastError := ""
 
-	var err error
-	sio.conn, err = serial.Open(sio.connOptions)
-	if err != nil {
-		sio.retryCount++
-		backoff := time.Duration(sio.retryCount) * time.Second
+	for {
+		conn, err := sio.openPort(options)
+		if err != nil {
 
-		if sio.retryCount > sio.maxRetries {
-			sio.logger.Errorw("Max connection retries reached",
-				"attempts", sio.retryCount,
-				"error", err)
-			return fmt.Errorf("max retries reached: %w", err)
-		}
+			// we may be waiting for the board for days, so only log when something changes
+			if err.Error() != lastError {
+				sio.logger.Warnw("Failed to connect, will keep trying", "comPort", options.PortName, "error", err)
+				lastError = err.Error()
+			}
 
-		sio.logger.Warnw("Connection failed, will retry",
-			"attempt", sio.retryCount,
-			"backoff", backoff,
-			"error", err)
+			if !notified {
+				notified = true
+				go sio.notifyConnectionFailure(options.PortName, err)
+			}
+		} else {
+			sio.lock.Lock()
 
-		time.Sleep(backoff)
-		return sio.connect()
-	}
-
-	// Reset retry count on successful connection
-	sio.retryCount = 0
-	sio.connected = true
-	sio.startReading()
-	return nil
-}
-
-func (sio *SerialIO) startReading() {
-	connReader := bufio.NewReader(sio.conn)
-	readTimeout := time.Second * 5
-
-	go func() {
-		for {
+			// we might have been stopped while opening the port
 			select {
-			case <-sio.stopChannel:
-				sio.close(sio.logger)
+			case <-stop:
+				conn.Close()
+				sio.lock.Unlock()
 				return
 			default:
-				// Set read deadline
-				if timeout, ok := sio.conn.(interface{ SetReadDeadline(time.Time) error }); ok {
-					_ = timeout.SetReadDeadline(time.Now().Add(readTimeout))
-				}
-
-				line, err := connReader.ReadString('\n')
-				if err != nil {
-					if err != io.EOF && !errors.Is(err, os.ErrDeadlineExceeded) {
-						sio.logger.Warnw("Failed to read line", "error", err)
-					}
-					sio.connected = false
-					return
-				}
-				sio.handleLine(sio.logger, line)
 			}
+
+			sio.conn = conn
+			sio.lock.Unlock()
+
+			sio.logger.Infow("Connected", "comPort", options.PortName)
+			notified = true
+			lastError = ""
+
+			// make sure that volumes are re-set according to the sliders' current positions
+			sio.lastKnownNumSliders = 0
+
+			err := sio.readLines(conn)
+
+			select {
+			case <-stop:
+				return // Stop already closed the connection
+			default:
+			}
+
+			sio.logger.Warnw("Connection lost, will try to reconnect", "comPort", options.PortName, "error", err)
+
+			// the port can't be opened again for as long as we're holding on to it
+			sio.lock.Lock()
+			if sio.conn == conn {
+				sio.closeConn()
+			}
+			sio.lock.Unlock()
 		}
-	}()
+
+		select {
+		case <-stop:
+			return
+		case <-time.After(sio.retryInterval):
+		}
+	}
+}
+
+// readLines handles incoming lines until reading from the connection fails
+func (sio *SerialIO) readLines(conn io.Reader) error {
+	connReader := bufio.NewReader(conn)
+
+	for {
+		line, err := connReader.ReadString('\n')
+		if err != nil {
+			return err
+		}
+
+		sio.handleLine(sio.logger, line)
+	}
+}
+
+func (sio *SerialIO) notifyConnectionFailure(comPort string, err error) {
+	message := "Make sure that your board is plugged in. deej will connect as soon as it's available."
+
+	if errors.Is(err, os.ErrPermission) {
+		message = "This serial port is busy, make sure to close any serial monitor or other deej instance."
+	} else if errors.Is(err, os.ErrNotExist) {
+		message = "Plug in your board and deej will connect automatically. If it's already plugged in, check the port in your configuration."
+	}
+
+	sio.deej.notifier.Notify(fmt.Sprintf("Can't connect to %s!", comPort), message)
 }
