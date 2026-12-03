@@ -24,6 +24,16 @@ const (
 
 	// how long to wait for the connection loop to exit when stopping
 	stopTimeout = time.Second
+
+	// raw value that counts as 100%. this is a bit lower than the actual maximum of 1023, since potentiometers
+	// often stop just short of it
+	fullVolumeRawValue = 1008
+
+	// noise reduction level that lets volume move at 1% increments, meant for hardware with a clean signal
+	noiseReductionMinimal = "minimal"
+
+	// how far a raw value has to move to be considered when using minimal noise reduction (1% is about 10)
+	minimalRawDifference = 4
 )
 
 // SerialIO provides a deej-aware abstraction layer to managing serial I/O
@@ -44,6 +54,7 @@ type SerialIO struct {
 
 	lastKnownNumSliders        int
 	currentSliderPercentValues []float32
+	currentSliderRawValues     []int // raw values that the above were last updated from
 
 	sliderMoveConsumers []chan SliderMoveEvent
 }
@@ -213,6 +224,7 @@ func (sio *SerialIO) updateSliderCount(logger *zap.SugaredLogger, numSliders int
 		logger.Infow("Detected sliders", "amount", numSliders)
 		sio.lastKnownNumSliders = numSliders
 		sio.currentSliderPercentValues = make([]float32, numSliders)
+		sio.currentSliderRawValues = make([]int, numSliders)
 
 		for idx := range sio.currentSliderPercentValues {
 			sio.currentSliderPercentValues[idx] = -1.0
@@ -233,7 +245,8 @@ func (sio *SerialIO) processSliderValues(logger *zap.SugaredLogger, splitLine []
 
 		normalizedScalar := sio.calculateNormalizedValue(number)
 
-		if util.SignificantlyDifferent(sio.currentSliderPercentValues[sliderIdx], normalizedScalar, sio.deej.config.NoiseReductionLevel) {
+		if sio.sliderMoved(sliderIdx, number, normalizedScalar) {
+			sio.currentSliderRawValues[sliderIdx] = number
 			sio.currentSliderPercentValues[sliderIdx] = normalizedScalar
 			moveEvents = append(moveEvents, SliderMoveEvent{
 				SliderID:     sliderIdx,
@@ -249,8 +262,30 @@ func (sio *SerialIO) processSliderValues(logger *zap.SugaredLogger, splitLine []
 	return moveEvents
 }
 
+// sliderMoved determines whether a slider has actually moved, as opposed to its value changing due to noise
+func (sio *SerialIO) sliderMoved(sliderIdx int, rawValue int, normalizedScalar float32) bool {
+	current := sio.currentSliderPercentValues[sliderIdx]
+
+	if sio.deej.config.NoiseReductionLevel != noiseReductionMinimal {
+		return util.SignificantlyDifferent(current, normalizedScalar, sio.deej.config.NoiseReductionLevel)
+	}
+
+	if normalizedScalar == current {
+		return false
+	}
+
+	// no known value yet, or the slider has reached the top
+	if current < 0 || rawValue >= fullVolumeRawValue {
+		return true
+	}
+
+	// comparing raw values (and not percents) keeps the volume from flickering between two adjacent percents
+	difference := rawValue - sio.currentSliderRawValues[sliderIdx]
+	return difference >= minimalRawDifference || difference <= -minimalRawDifference
+}
+
 func (sio *SerialIO) calculateNormalizedValue(rawValue int) float32 {
-	dirtyFloat := float32(rawValue) / 1023.0
+	dirtyFloat := float32(min(rawValue, fullVolumeRawValue)) / fullVolumeRawValue
 	normalizedScalar := util.NormalizeScalar(dirtyFloat)
 
 	if sio.deej.config.InvertSliders {

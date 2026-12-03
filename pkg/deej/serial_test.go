@@ -3,7 +3,9 @@ package deej
 import (
 	"errors"
 	"io"
+	"math"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -177,4 +179,98 @@ func TestStopAndRestartWhileBoardIsSilent(t *testing.T) {
 	}
 
 	requireStops(t, sio) // stopping twice is harmless
+}
+
+// potentiometers often stop just short of 1023, which used to leave the volume at 97-99%
+func TestSliderReachesFullVolume(t *testing.T) {
+	for _, raw := range []string{"1016", "1020", "1022", "1023"} {
+		for _, previous := range []string{"993", "1003"} { // 97%, 98%
+			sio, _ := newTestSerialIO(t)
+			events := sio.SubscribeToSliderMoveEvents()
+
+			sio.handleLine(sio.logger, previous+"\r\n")
+			<-events
+			sio.handleLine(sio.logger, raw+"\r\n")
+
+			select {
+			case event := <-events:
+				if event.PercentValue != 1 {
+					t.Errorf("%s -> %s: expected full volume, got %v", previous, raw, event.PercentValue)
+				}
+			default:
+				t.Errorf("%s -> %s: volume didn't change", previous, raw)
+			}
+		}
+	}
+}
+
+func TestSliderEdgesWhenInverted(t *testing.T) {
+	sio, _ := newTestSerialIO(t)
+	sio.deej.config.InvertSliders = true
+
+	for raw, expected := range map[int]float32{0: 1, 5: 1, 1016: 0, 1023: 0} {
+		if value := sio.calculateNormalizedValue(raw); value != expected {
+			t.Errorf("%d: expected %v, got %v", raw, expected, value)
+		}
+	}
+}
+
+func minimalNoiseSerialIO(t *testing.T) (*SerialIO, func(raw ...int) []int) {
+	sio, _ := newTestSerialIO(t)
+	sio.deej.config.NoiseReductionLevel = "minimal"
+	sio.updateSliderCount(sio.logger, 1)
+
+	// feeds raw values and returns the resulting volume changes, in percents
+	return sio, func(raw ...int) []int {
+		percents := []int{}
+		for _, value := range raw {
+			for _, event := range sio.processSliderValues(sio.logger, []string{strconv.Itoa(value)}) {
+				percents = append(percents, int(math.Round(float64(event.PercentValue)*100)))
+			}
+		}
+		return percents
+	}
+}
+
+func TestMinimalNoiseReductionMovesInSinglePercents(t *testing.T) {
+	_, feed := minimalNoiseSerialIO(t)
+
+	up, down := []int{}, []int{}
+	for raw := 0; raw <= 1016; raw++ {
+		up = append(up, raw)
+		down = append(down, 1016-raw)
+	}
+
+	percents := feed(up...)
+	if len(percents) != 101 {
+		t.Fatalf("expected every percent from 0 to 100, got %v", percents)
+	}
+	for i, percent := range percents {
+		if percent != i {
+			t.Fatalf("expected every percent from 0 to 100, got %v", percents)
+		}
+	}
+
+	percents = feed(down...)
+	if len(percents) != 100 || percents[0] != 99 || percents[99] != 0 {
+		t.Fatalf("expected every percent from 99 to 0, got %v", percents)
+	}
+}
+
+// no matter where the slider rests, a jitter of 2 raw units mustn't make the volume flicker
+func TestMinimalNoiseReductionIgnoresJitter(t *testing.T) {
+	for position := 1; position <= 1022; position++ {
+		_, feed := minimalNoiseSerialIO(t)
+		feed(position)
+
+		jitter := []int{}
+		for i := 0; i < 10; i++ {
+			jitter = append(jitter, position+1, position-1, position)
+		}
+
+		// settling once (i.e. snapping to 100%) is fine
+		if percents := feed(jitter...); len(percents) > 1 {
+			t.Errorf("volume flickers at %d: %v", position, percents)
+		}
+	}
 }
